@@ -5,12 +5,18 @@ import android.util.Log
 import android.widget.Toast
 import com.nuvio.tv.R
 import com.nuvio.tv.core.apps.InstalledApp
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.runInterruptible
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Force-stops an installed app from the launcher's app-actions menu using the TV's on-device loopback ADB
@@ -78,8 +84,60 @@ internal object AppForceStop {
     ): Boolean {
         if (packageName == ownPackageName || !DeviceCommands.isValidPackageName(packageName)) return false
         val result = withTimeoutOrNull(timeoutMs) {
-            runCatching { runForceStop(packageName) }.getOrElse { Result.failure(it) }
+            try {
+                runForceStop(packageName)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                Result.failure(e)
+            }
         }
         return result?.isSuccess == true
+    }
+
+    /**
+     * Runs a blocking two-phase ADB force-stop ([connect], then [sendCommand]) with interruptible cancellation
+     * and [onCancel] cleanup (e.g. closing the ADB socket). Guarantees [sendCommand] is never called if the
+     * coroutine is cancelled or times out before or during [connect].
+     */
+    internal suspend fun <C> runCancellableForceStop(
+        connect: () -> C?,
+        sendCommand: (C) -> Unit,
+        onCancel: () -> Unit = {},
+        onFinally: (C?) -> Unit = {}
+    ) = coroutineScope {
+        val cancelled = AtomicBoolean(false)
+        val completed = AtomicBoolean(false)
+        val cancelWatcher = launch(start = CoroutineStart.UNDISPATCHED) {
+            try {
+                awaitCancellation()
+            } finally {
+                if (!completed.get()) {
+                    cancelled.set(true)
+                    runCatching { onCancel() }
+                }
+            }
+        }
+        try {
+            runInterruptible(Dispatchers.IO) {
+                var connection: C? = null
+                try {
+                    if (cancelled.get() || Thread.currentThread().isInterrupted) {
+                        throw CancellationException("Force stop cancelled before connect")
+                    }
+                    connection = connect()
+                    if (cancelled.get() || Thread.currentThread().isInterrupted) {
+                        throw CancellationException("Force stop cancelled before sending command")
+                    }
+                    val active = checkNotNull(connection) { "Could not reach the TV's debugging. Is it still switched on?" }
+                    sendCommand(active)
+                } finally {
+                    runCatching { onFinally(connection) }
+                }
+            }
+        } finally {
+            completed.set(true)
+            cancelWatcher.cancel()
+        }
     }
 }

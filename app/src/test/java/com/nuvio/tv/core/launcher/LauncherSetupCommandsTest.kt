@@ -1,5 +1,6 @@
 package com.nuvio.tv.core.launcher
 
+import kotlinx.coroutines.launch
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -267,5 +268,105 @@ class AppForceStopTest {
                 timeoutMs = 50
             )
         )
+    }
+
+    @Test
+    fun blockingConnectTimesOutPromptlyAndNeverSendsForceStop() = kotlinx.coroutines.runBlocking {
+        val connectEntered = java.util.concurrent.CountDownLatch(1)
+        val cancelCalled = java.util.concurrent.atomic.AtomicBoolean(false)
+        val commandSent = java.util.concurrent.atomic.AtomicBoolean(false)
+        val finallyCalled = java.util.concurrent.CountDownLatch(1)
+
+        val started = System.nanoTime()
+        val ok = AppForceStop.execute(
+            packageName = "com.example.video",
+            ownPackageName = "com.nuvio.tv.launcher",
+            timeoutMs = 120,
+            runForceStop = {
+                AppForceStop.runCancellableForceStop(
+                    connect = {
+                        connectEntered.countDown()
+                        // Simulates a blocking ADB socket waiting on authorization.
+                        Thread.sleep(5_000)
+                        "conn"
+                    },
+                    sendCommand = { commandSent.set(true) },
+                    onCancel = { cancelCalled.set(true) },
+                    onFinally = { finallyCalled.countDown() }
+                )
+                Result.success(Unit)
+            }
+        )
+        val elapsedMs = (System.nanoTime() - started) / 1_000_000L
+
+        assertFalse(ok)
+        assertTrue(connectEntered.await(1, java.util.concurrent.TimeUnit.SECONDS))
+        assertTrue("onCancel should disconnect the blocking ADB socket", cancelCalled.get())
+        assertTrue("finally cleanup should run after cancellation", finallyCalled.await(1, java.util.concurrent.TimeUnit.SECONDS))
+        assertFalse("Timed-out operation must never send am force-stop", commandSent.get())
+        assertTrue("Timeout should return promptly without waiting for 5s sleep (took ${elapsedMs}ms)", elapsedMs < 1_500L)
+    }
+
+    @Test
+    fun lateAuthorizationAfterTimeoutNeverSendsForceStop() = kotlinx.coroutines.runBlocking {
+        // Simulates an ADB connect() call that ignores Thread.interrupt() and only returns once
+        // onCancel() closes the socket — returning a non-null connection right after timeout.
+        val releaseConnect = java.util.concurrent.CountDownLatch(1)
+        val commandSent = java.util.concurrent.atomic.AtomicBoolean(false)
+        val closed = java.util.concurrent.CountDownLatch(1)
+
+        val ok = AppForceStop.execute(
+            packageName = "com.example.video",
+            ownPackageName = "com.nuvio.tv.launcher",
+            timeoutMs = 80,
+            runForceStop = {
+                AppForceStop.runCancellableForceStop(
+                    connect = {
+                        while (true) {
+                            try {
+                                releaseConnect.await()
+                                break
+                            } catch (_: InterruptedException) {
+                                // Intentionally swallow interrupt to simulate a late connect() return.
+                            }
+                        }
+                        "late-connection"
+                    },
+                    sendCommand = { commandSent.set(true) },
+                    onCancel = { releaseConnect.countDown() },
+                    onFinally = { closed.countDown() }
+                )
+                Result.success(Unit)
+            }
+        )
+
+        assertFalse(ok)
+        assertTrue(closed.await(1, java.util.concurrent.TimeUnit.SECONDS))
+        assertFalse("Late authorization after timeout must never send am force-stop", commandSent.get())
+    }
+
+    @Test
+    fun cancelledCoroutineNeverSendsForceStop() = kotlinx.coroutines.runBlocking {
+        val connectEntered = java.util.concurrent.CountDownLatch(1)
+        val cancelCalled = java.util.concurrent.atomic.AtomicBoolean(false)
+        val commandSent = java.util.concurrent.atomic.AtomicBoolean(false)
+
+        val job = launch {
+            AppForceStop.runCancellableForceStop(
+                connect = {
+                    connectEntered.countDown()
+                    Thread.sleep(5_000)
+                    "conn"
+                },
+                sendCommand = { commandSent.set(true) },
+                onCancel = { cancelCalled.set(true) }
+            )
+        }
+        assertTrue(connectEntered.await(1, java.util.concurrent.TimeUnit.SECONDS))
+        job.cancel()
+        job.join()
+
+        assertTrue(cancelCalled.get())
+        assertFalse(commandSent.get())
     }
 }

@@ -10,6 +10,7 @@ import com.nuvio.tv.MainActivity
 import com.nuvio.tv.R
 import io.github.muntashirakon.adb.AbsAdbConnectionManager
 import io.github.muntashirakon.adb.AdbPairingRequiredException
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -94,27 +95,57 @@ internal class LoopbackAdbSetup(private val context: Context) : LocalAdbSetup {
         }
 
     override suspend fun forceStop(packageName: String): Result<Unit> =
-        withContext(Dispatchers.IO) {
-            runCatching {
-                require(DeviceCommands.isValidPackageName(packageName)) { "Invalid package name: $packageName" }
-                check(packageName != context.packageName) { "Refusing to force-stop self" }
-                withConnection { manager ->
-                    val connected = try {
-                        connect(manager, connectPort = null, onStep = {})
-                    } catch (e: PairingCodeNeededException) {
-                        throw IllegalStateException("This TV isn't set up yet. Run the setup first.", e)
-                    }
-                    check(connected) { "Could not reach the TV's debugging. Is it still switched on?" }
-                    val out = shell(manager, DeviceCommands.forceStop(packageName))
+        try {
+            require(DeviceCommands.isValidPackageName(packageName)) { "Invalid package name: $packageName" }
+            check(packageName != context.packageName) { "Refusing to force-stop self" }
+            val deadlineMs = android.os.SystemClock.elapsedRealtime() + AppForceStop.TIMEOUT_MS
+            val manager = KeyStoreAdbConnectionManager(context)
+            AppForceStop.runCancellableForceStop(
+                connect = {
+                    manager.setApi(Build.VERSION.SDK_INT)
+                    manager.setTimeout(FORCE_STOP_CONNECT_TIMEOUT_S, TimeUnit.SECONDS)
+                    val connected = connectForForceStop(manager)
+                    if (connected) manager else null
+                },
+                sendCommand = { activeManager ->
+                    val remainingS = ((deadlineMs - android.os.SystemClock.elapsedRealtime()) / 1000L)
+                        .coerceIn(1L, FORCE_STOP_SHELL_TIMEOUT_S)
+                    val out = shell(activeManager, DeviceCommands.forceStop(packageName), timeoutS = remainingS)
                     val trimmed = out.trim()
                     check(
                         !trimmed.contains("Exception", ignoreCase = true) &&
                             !trimmed.startsWith("Error", ignoreCase = true)
                     ) { trimmed }
-                }
-                Unit
-            }.onFailure { Log.w(TAG, "Loopback ADB force-stop $packageName failed", it) }
+                },
+                onCancel = { runCatching { manager.disconnect() } },
+                onFinally = { runCatching { manager.close() } }
+            )
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Throwable) {
+            Log.w(TAG, "Loopback ADB force-stop $packageName failed", e)
+            Result.failure(e)
         }
+
+    /**
+     * Non-interactive connection for quick background actions like Force Stop: never waits 180 s for an
+     * interactive "Allow debugging?" prompt or launches the Fire TV consent dialog.
+     */
+    private fun connectForForceStop(manager: AbsAdbConnectionManager): Boolean = try {
+        if (DebuggingStatus.networkDebuggingOpen()) {
+            manager.setThrowOnUnauthorised(true)
+            try {
+                manager.connect(LOOPBACK, DebuggingStatus.NETWORK_DEBUGGING_PORT)
+            } finally {
+                manager.setThrowOnUnauthorised(false)
+            }
+        } else {
+            manager.autoConnect(context, FORCE_STOP_CONNECT_TIMEOUT_MS)
+        }
+    } catch (e: AdbPairingRequiredException) {
+        throw IllegalStateException("This TV isn't set up yet. Run the setup first.", e)
+    }
 
     /**
      * Runs [block] with a connection manager, then closes the connection and only after that the tunnel under it. The
@@ -492,6 +523,10 @@ internal class LoopbackAdbSetup(private val context: Context) : LocalAdbSetup {
         const val RETRY_PAUSE_MS = 1_500L
         const val CLOSE_MS = 300L
         const val SHELL_TIMEOUT_S = 20L
+        /** Quick non-interactive timeouts for Force Stop, strictly within [AppForceStop.TIMEOUT_MS]. */
+        const val FORCE_STOP_CONNECT_TIMEOUT_S = 10L
+        const val FORCE_STOP_CONNECT_TIMEOUT_MS = FORCE_STOP_CONNECT_TIMEOUT_S * 1_000L
+        const val FORCE_STOP_SHELL_TIMEOUT_S = 5L
         /** The speed-up compile: well over a minute on a slow 32-bit TV. */
         const val COMPILE_TIMEOUT_S = 5 * 60L
         /** Fire OS refuses the TV's own connection within a moment; a real "Allow?" prompt takes longer. */
